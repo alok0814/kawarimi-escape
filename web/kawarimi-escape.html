@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>身代わりエスケープ | 会議から消えるやつ</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background:#111; color:#eee; font-family: "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:20px 12px 40px; }
+  h1 { font-size:20px; margin-bottom:4px; }
+  .sub { color:#999; font-size:13px; margin-bottom:16px; text-align:center; }
+  .stage-wrap { width:min(960px, 100%); background:#1c1c1e; border-radius:14px; padding:14px; box-shadow:0 8px 30px rgba(0,0,0,.5); }
+  .tile { position:relative; border-radius:10px; overflow:hidden; background:#000; aspect-ratio:16/9; }
+  canvas { width:100%; height:100%; display:block; }
+  .nametag { position:absolute; left:10px; bottom:10px; background:rgba(0,0,0,.55); padding:3px 10px; border-radius:6px; font-size:13px; }
+  .mic { position:absolute; right:10px; bottom:10px; background:rgba(0,0,0,.55); width:30px; height:30px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:14px; }
+  .status { margin:12px 2px 4px; font-size:14px; min-height:20px; }
+  .status b { color:#ffd34d; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  button { border:0; border-radius:9px; padding:11px 16px; font-size:14px; font-weight:700; cursor:pointer; background:#2c2c2e; color:#eee; }
+  button.primary { background:#e33; color:#fff; }
+  button.go { background:#0a84ff; color:#fff; }
+  button:disabled { opacity:.35; cursor:default; }
+  .howto { width:min(960px,100%); margin-top:18px; background:#1c1c1e; border-radius:14px; padding:16px 18px; font-size:13.5px; line-height:1.8; color:#ccc; }
+  .howto h2 { font-size:15px; color:#eee; margin-bottom:6px; }
+  .howto ol { padding-left:20px; }
+  .kbd { background:#333; border-radius:4px; padding:1px 7px; font-family:monospace; }
+  video { display:none; }
+  /* OBSモード（?obs=1）：配信用にUIを消して映像だけにする */
+  body.obs { padding:0; background:#000; }
+  body.obs h1, body.obs .sub, body.obs .howto { display:none; }
+  body.obs .stage-wrap { width:100vw; height:100vh; padding:0; border-radius:0; position:relative; background:#000; box-shadow:none; }
+  body.obs .tile { border-radius:0; width:100%; height:100%; aspect-ratio:auto; }
+  body.obs .nametag, body.obs .mic { display:none; }
+  body.obs .panel { position:absolute; left:0; right:0; bottom:0; padding:8px 12px 10px; background:rgba(0,0,0,.55); opacity:.15; transition:opacity .2s; z-index:5; }
+  body.obs .panel:hover { opacity:1; }
+</style>
+</head>
+<body>
+<h1>🥷 身代わりエスケープ</h1>
+<p class="sub">両手を上げると、煙と一緒に消えて丸太だけが残る。Zoom / Teams / Meet の「自分映像」っぽく再現した試作版。</p>
+
+<div class="stage-wrap">
+  <div class="tile">
+    <canvas id="stage" width="1280" height="720"></canvas>
+    <div class="nametag">You</div>
+    <div class="mic">🎙️</div>
+  </div>
+  <div class="panel">
+  <div class="status" id="status">まず「カメラを開始」を押してね。</div>
+  <div class="row">
+    <button id="btnCam" class="go">① カメラを開始</button>
+    <button id="btnBg" disabled>② 席を外して、背景だけを撮影</button>
+    <button id="btnEscape" class="primary" disabled>🥷 身代わりの術！</button>
+    <button id="btnBack" disabled>↩️ 戻る</button>
+  </div>
+  <div class="row">
+    <span style="font-size:12.5px;color:#888;">ジェスチャーでも発動できる：両手を頭の高さまで上げて少しキープ ／ キーボードの <span class="kbd">Space</span> でも可 ／ 背景撮影は <span class="kbd">B</span></span>
+  </div>
+  </div>
+</div>
+
+<div class="howto">
+  <h2>使い方</h2>
+  <ol>
+    <li>「カメラを開始」→ 自分が映るのを確認</li>
+    <li>一度席を外して、誰もいない背景だけの状態で「背景だけを撮影」。これが消えた後の画面になる</li>
+    <li>席に戻って「身代わりの術！」か、両手を上げるジェスチャーで発動。煙 → 丸太だけ残る</li>
+    <li>実際の Zoom / Teams で使うには、この画面を OBS で取り込んで「仮想カメラ」として会議アプリに渡す（詳しくはチャットで説明するね）</li>
+  </ol>
+</div>
+
+<video id="cam" autoplay playsinline muted></video>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script>
+const video = document.getElementById('cam');
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const btnCam = document.getElementById('btnCam');
+const btnBg = document.getElementById('btnBg');
+const btnEscape = document.getElementById('btnEscape');
+const btnBack = document.getElementById('btnBack');
+const W = 1280, H = 720;
+const OBS_MODE = new URLSearchParams(location.search).get('obs') === '1';
+if (OBS_MODE) document.body.classList.add('obs');
+const MIRROR = !OBS_MODE;   // OBS配信時は相手側の映像なので反転しない
+
+let mode = 'idle';           // idle | live | smokeOut | gone | smokeIn
+let bgImage = null;          // きれいな背景（clean plate）
+let smoke = [];              // 煙パーティクル
+let modeStart = 0;
+let logStart = 0;
+let handsHoldSince = 0;
+let lastTrigger = 0;
+let audioCtx = null;
+
+function setStatus(html){ statusEl.innerHTML = html; }
+
+function poof(){
+  try{
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const dur = 0.5, sr = audioCtx.sampleRate;
+    const buf = audioCtx.createBuffer(1, sr * dur, sr);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+    const src = audioCtx.createBufferSource(); src.buffer = buf;
+    const f = audioCtx.createBiquadFilter(); f.type = 'lowpass';
+    f.frequency.setValueAtTime(3000, audioCtx.currentTime);
+    f.frequency.exponentialRampToValueAtTime(200, audioCtx.currentTime + dur);
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.7, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + dur);
+    src.connect(f); f.connect(g); g.connect(audioCtx.destination);
+    src.start();
+  }catch(e){}
+}
+
+function spawnSmoke(cx, cy, spreadX, spreadY, n){
+  for (let i = 0; i < n; i++){
+    smoke.push({
+      x: cx + (Math.random() - 0.5) * spreadX,
+      y: cy + (Math.random() - 0.5) * spreadY,
+      r: 20 + Math.random() * 40,
+      vr: 90 + Math.random() * 130,
+      vx: (Math.random() - 0.5) * 60,
+      vy: -30 - Math.random() * 60,
+      a: 0.55 + Math.random() * 0.35,
+      life: 1
+    });
+  }
+}
+
+function drawSmoke(dt){
+  smoke = smoke.filter(p => p.life > 0);
+  for (const p of smoke){
+    p.x += p.vx * dt; p.y += p.vy * dt; p.r += p.vr * dt;
+    p.life -= dt * 0.9; p.a *= 0.995;
+    const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, p.r);
+    g.addColorStop(0, 'rgba(245,245,245,' + (0.75 * p.life * p.a + 0.2 * p.life) + ')');
+    g.addColorStop(0.7, 'rgba(220,220,220,' + (0.45 * p.life) + ')');
+    g.addColorStop(1, 'rgba(210,210,210,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+function drawLog(x, y, w, bounce){
+  const h = w * 0.34;
+  const yy = y + bounce;
+  ctx.save();
+  ctx.translate(x, yy);
+  // 本体
+  const grad = ctx.createLinearGradient(0, -h/2, 0, h/2);
+  grad.addColorStop(0, '#a06a35'); grad.addColorStop(0.5, '#8a5a2b'); grad.addColorStop(1, '#6e4520');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.roundRect(-w/2, -h/2, w, h, h/2);
+  ctx.fill();
+  // 樹皮の筋
+  ctx.strokeStyle = 'rgba(60,35,12,0.5)'; ctx.lineWidth = 3;
+  for (let i = -1; i <= 1; i++){
+    ctx.beginPath();
+    ctx.moveTo(-w/2 + 14, i * h * 0.22);
+    ctx.bezierCurveTo(-w*0.2, i * h * 0.22 + 6, w*0.2, i * h * 0.22 - 6, w/2 - 14, i * h * 0.22);
+    ctx.stroke();
+  }
+  // 切り口（年輪）
+  ctx.fillStyle = '#e8cf9f';
+  ctx.beginPath(); ctx.ellipse(-w/2 + 4, 0, h*0.52, h/2, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#b98d4f'; ctx.lineWidth = 3;
+  for (const rr of [0.32, 0.55, 0.78]){
+    ctx.beginPath(); ctx.ellipse(-w/2 + 4, 0, h*0.52*rr, h/2*rr, 0, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawVideo(){
+  ctx.save();
+  if (MIRROR){ ctx.translate(W, 0); ctx.scale(-1, 1); }   // 通常モードは自分視点のミラー表示
+  ctx.drawImage(video, 0, 0, W, H);
+  ctx.restore();
+}
+
+function drawBackground(){
+  if (bgImage){ ctx.drawImage(bgImage, 0, 0, W, H); }
+  else {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#2a2f3a'); g.addColorStop(1, '#171a21');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  }
+}
+
+let lastT = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now - lastT) / 1000); lastT = now;
+  ctx.clearRect(0, 0, W, H);
+
+  if (mode === 'idle'){
+    drawBackground();
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.font = '28px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('カメラを開始すると、ここに自分の映像が出ます', W/2, H/2);
+  }
+  else if (mode === 'live'){
+    drawVideo();
+    drawSmoke(dt);
+  }
+  else if (mode === 'smokeOut'){
+    drawVideo();
+    if (now - modeStart < 250 && smoke.length < 30) spawnSmoke(W/2, H*0.55, W*0.55, H*0.6, 14);
+    drawSmoke(dt);
+    if (now - modeStart > 620){ mode = 'gone'; logStart = now; }
+  }
+  else if (mode === 'gone'){
+    drawBackground();
+    const t = (now - logStart) / 1000;
+    const bounce = t < 0.45 ? Math.abs(Math.sin(t * 14)) * 26 * (1 - t / 0.45) - 60 * Math.max(0, 1 - t / 0.3) : 0;
+    drawLog(W/2, H * 0.78, 300, bounce);
+    drawSmoke(dt);
+  }
+  else if (mode === 'smokeIn'){
+    drawBackground();
+    drawLog(W/2, H * 0.78, 300, 0);
+    if (now - modeStart < 250 && smoke.length < 30) spawnSmoke(W/2, H*0.55, W*0.55, H*0.6, 14);
+    drawSmoke(dt);
+    if (now - modeStart > 620){ mode = 'live'; setStatus('<b>戻ってきた。</b>もう一度消えるなら両手上げ or ボタン。'); btnEscape.disabled = false; btnBack.disabled = true; }
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+function escape(){
+  if (mode !== 'live') return;
+  mode = 'smokeOut'; modeStart = performance.now();
+  poof();
+  setStatus('<b>ドロン！</b> 煙と一緒に消えた…（はず）');
+  btnEscape.disabled = true; btnBack.disabled = false;
+}
+function comeBack(){
+  if (mode !== 'gone') return;
+  mode = 'smokeIn'; modeStart = performance.now();
+  poof();
+  setStatus('戻ります…');
+  btnBack.disabled = true;
+}
+
+btnCam.onclick = async () => {
+  try{
+    // カメラ開始のクリックを「ユーザー操作」として AudioContext を解放しておく（OBSのInteract経由でも有効）
+    try{ audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); if (audioCtx.state === 'suspended') audioCtx.resume(); }catch(e){}
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    mode = 'live';
+    btnCam.disabled = true; btnBg.disabled = false; btnEscape.disabled = false;
+    setStatus('カメラOK。次に、一度席を外して<b>背景だけを撮影</b>すると、消えた後の画面が自然になるよ。');
+    startHands();
+  }catch(e){
+    setStatus('カメラが使えなかった： ' + e.message);
+  }
+};
+
+btnBg.onclick = () => {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const cx = c.getContext('2d');
+  if (MIRROR){ cx.translate(W, 0); cx.scale(-1, 1); }
+  cx.drawImage(video, 0, 0, W, H);
+  bgImage = c;
+  setStatus('<b>背景を撮影した。</b>席に戻ってOK。両手を上げるかボタンで発動してみて。');
+};
+
+btnEscape.onclick = escape;
+btnBack.onclick = comeBack;
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space'){ e.preventDefault(); (mode === 'live') ? escape() : comeBack(); }
+  if (e.code === 'KeyB' && !btnBg.disabled){ btnBg.onclick(); }
+});
+
+// OBSモードでは読み込みと同時にカメラを開始する
+if (OBS_MODE){
+  window.addEventListener('load', () => {
+    setStatus('OBSモード：カメラを自動開始します…');
+    btnCam.onclick();
+  });
+}
+
+// ---- 両手上げジェスチャー検出 (MediaPipe Hands) ----
+function startHands(){
+  if (typeof Hands === 'undefined'){ setStatus('ジェスチャー検出ライブラリが読み込めなかった。ボタンとSpaceキーで代用してね。'); return; }
+  const hands = new Hands({ locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands/' + f });
+  hands.setOptions({ maxNumHands: 2, modelComplexity: 0, minDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+  hands.onResults(res => {
+    const now = performance.now();
+    let both = false;
+    if (res.multiHandLandmarks && res.multiHandLandmarks.length >= 2){
+      both = res.multiHandLandmarks.every(lm => lm[0].y < 0.48);  // 両手首が画面の上半分＝手を上げた
+    }
+    if (both){
+      if (!handsHoldSince) handsHoldSince = now;
+      if (now - handsHoldSince > 450 && now - lastTrigger > 2500){
+        lastTrigger = now; handsHoldSince = 0;
+        (mode === 'live') ? escape() : comeBack();
+      }
+    } else handsHoldSince = 0;
+  });
+  const cam = new Camera(video, { onFrame: async () => { await hands.send({ image: video }); }, width: 1280, height: 720 });
+  cam.start();
+}
+</script>
+</body>
+</html>
